@@ -13,16 +13,23 @@
 (define-constant ERR_REWARD_ALREADY_CLAIMED (err u106))
 (define-constant ERR_BACKUP_EXPIRED (err u107))
 (define-constant ERR_INSUFFICIENT_STAKE (err u108))
+(define-constant ERR_VERSION_NOT_FOUND (err u109))
+(define-constant ERR_INVALID_VERSION (err u110))
+(define-constant ERR_VERSION_LIMIT_EXCEEDED (err u111))
+(define-constant ERR_CANNOT_DELETE_LATEST (err u112))
 
 (define-constant BACKUP_DURATION u144) ;; ~24 hours in blocks
 (define-constant MIN_STAKE_AMOUNT u1000)
 (define-constant REWARD_PER_BLOCK u10)
 (define-constant PROOF_INTERVAL u72) ;; ~12 hours
+(define-constant MAX_VERSIONS_PER_FILE u10)
+(define-constant VERSION_CLEANUP_THRESHOLD u5)
 
 ;; data vars
 (define-data-var total-files-backed-up uint u0)
 (define-data-var total-rewards-distributed uint u0)
 (define-data-var contract-balance uint u0)
+(define-data-var total-versions-created uint u0)
 
 ;; data maps
 (define-map files
@@ -67,6 +74,38 @@
     proof-hash: (buff 32),
     is-valid: bool,
     verified-at: uint
+  }
+)
+
+(define-map file-versions
+  { file-hash: (buff 32), version: uint }
+  {
+    parent-hash: (buff 32),
+    version-hash: (buff 32),
+    owner: principal,
+    created-at: uint,
+    size: uint,
+    is-active: bool,
+    change-description: (string-ascii 256)
+  }
+)
+
+(define-map version-metadata
+  { file-hash: (buff 32) }
+  {
+    latest-version: uint,
+    total-versions: uint,
+    first-version-hash: (buff 32),
+    created-by: principal,
+    last-updated: uint
+  }
+)
+
+(define-map version-links
+  { file-hash: (buff 32), version: uint }
+  {
+    previous-version: (optional uint),
+    next-version: (optional uint)
   }
 )
 
@@ -233,6 +272,192 @@
   )
 )
 
+(define-public (create-file-version (file-hash (buff 32)) (version-hash (buff 32)) (parent-hash (buff 32)) (file-size uint) (change-description (string-ascii 256)))
+  (let (
+    (version-owner tx-sender)
+    (metadata (map-get? version-metadata { file-hash: file-hash }))
+    (new-version-number (match metadata
+      existing-meta (+ (get latest-version existing-meta) u1)
+      u1))
+  )
+    (asserts! (> file-size u0) ERR_INVALID_FILE)
+    (asserts! (<= new-version-number MAX_VERSIONS_PER_FILE) ERR_VERSION_LIMIT_EXCEEDED)
+    
+    (if (is-some metadata)
+      (let ((meta-data (unwrap-panic metadata)))
+        (asserts! (is-eq version-owner (get created-by meta-data)) ERR_UNAUTHORIZED)
+        
+        (map-set version-metadata
+          { file-hash: file-hash }
+          (merge meta-data {
+            latest-version: new-version-number,
+            total-versions: (+ (get total-versions meta-data) u1),
+            last-updated: stacks-block-height
+          })
+        )
+        
+        (map-set version-links
+          { file-hash: file-hash, version: (get latest-version meta-data) }
+          {
+            previous-version: (some (- (get latest-version meta-data) u1)),
+            next-version: (some new-version-number)
+          }
+        )
+      )
+      (map-set version-metadata
+        { file-hash: file-hash }
+        {
+          latest-version: u1,
+          total-versions: u1,
+          first-version-hash: version-hash,
+          created-by: version-owner,
+          last-updated: stacks-block-height
+        }
+      )
+    )
+    
+    (map-set file-versions
+      { file-hash: file-hash, version: new-version-number }
+      {
+        parent-hash: parent-hash,
+        version-hash: version-hash,
+        owner: version-owner,
+        created-at: stacks-block-height,
+        size: file-size,
+        is-active: true,
+        change-description: change-description
+      }
+    )
+    
+    (map-set version-links
+      { file-hash: file-hash, version: new-version-number }
+      {
+        previous-version: (if (> new-version-number u1) (some (- new-version-number u1)) none),
+        next-version: none
+      }
+    )
+    
+    (var-set total-versions-created (+ (var-get total-versions-created) u1))
+    (ok new-version-number)
+  )
+)
+
+(define-public (delete-file-version (file-hash (buff 32)) (version uint))
+  (let (
+    (version-data (unwrap! (map-get? file-versions { file-hash: file-hash, version: version }) ERR_VERSION_NOT_FOUND))
+    (metadata (unwrap! (map-get? version-metadata { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (version-links-data (unwrap! (map-get? version-links { file-hash: file-hash, version: version }) ERR_VERSION_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner version-data)) ERR_UNAUTHORIZED)
+    (asserts! (< version (get latest-version metadata)) ERR_CANNOT_DELETE_LATEST)
+    (asserts! (get is-active version-data) ERR_INVALID_VERSION)
+    
+    (map-set file-versions
+      { file-hash: file-hash, version: version }
+      (merge version-data { is-active: false })
+    )
+    
+    (match (get previous-version version-links-data)
+      prev-version
+      (map-set version-links
+        { file-hash: file-hash, version: prev-version }
+        (merge (unwrap-panic (map-get? version-links { file-hash: file-hash, version: prev-version }))
+          { next-version: (get next-version version-links-data) }
+        )
+      )
+      true
+    )
+    
+    (match (get next-version version-links-data)
+      next-version
+      (map-set version-links
+        { file-hash: file-hash, version: next-version }
+        (merge (unwrap-panic (map-get? version-links { file-hash: file-hash, version: next-version }))
+          { previous-version: (get previous-version version-links-data) }
+        )
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (restore-file-version (file-hash (buff 32)) (version uint))
+  (let (
+    (version-data (unwrap! (map-get? file-versions { file-hash: file-hash, version: version }) ERR_VERSION_NOT_FOUND))
+    (metadata (unwrap! (map-get? version-metadata { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner version-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active version-data) ERR_INVALID_VERSION)
+    
+    (let ((new-version-number (+ (get latest-version metadata) u1)))
+      (asserts! (<= new-version-number MAX_VERSIONS_PER_FILE) ERR_VERSION_LIMIT_EXCEEDED)
+      
+      (map-set version-metadata
+        { file-hash: file-hash }
+        (merge metadata {
+          latest-version: new-version-number,
+          total-versions: (+ (get total-versions metadata) u1),
+          last-updated: stacks-block-height
+        })
+      )
+      
+      (map-set file-versions
+        { file-hash: file-hash, version: new-version-number }
+        {
+          parent-hash: (get version-hash version-data),
+          version-hash: (get version-hash version-data),
+          owner: tx-sender,
+          created-at: stacks-block-height,
+          size: (get size version-data),
+          is-active: true,
+          change-description: "Restored from version"
+        }
+      )
+      
+      (map-set version-links
+        { file-hash: file-hash, version: (get latest-version metadata) }
+        {
+          previous-version: (some (- (get latest-version metadata) u1)),
+          next-version: (some new-version-number)
+        }
+      )
+      
+      (map-set version-links
+        { file-hash: file-hash, version: new-version-number }
+        {
+          previous-version: (some (get latest-version metadata)),
+          next-version: none
+        }
+      )
+      
+      (var-set total-versions-created (+ (var-get total-versions-created) u1))
+      (ok new-version-number)
+    )
+  )
+)
+
+(define-public (cleanup-old-versions (file-hash (buff 32)))
+  (let (
+    (metadata (unwrap! (map-get? version-metadata { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (total-versions (get total-versions metadata))
+    (target-version (- (get latest-version metadata) VERSION_CLEANUP_THRESHOLD))
+  )
+    (asserts! (is-eq tx-sender (get created-by metadata)) ERR_UNAUTHORIZED)
+    (asserts! (> total-versions VERSION_CLEANUP_THRESHOLD) ERR_INVALID_VERSION)
+    
+    (begin
+      (cleanup-versions-at-version file-hash u1 target-version)
+      (cleanup-versions-at-version file-hash u2 target-version)
+      (cleanup-versions-at-version file-hash u3 target-version)
+      (cleanup-versions-at-version file-hash u4 target-version)
+      (cleanup-versions-at-version file-hash u5 target-version)
+      (ok true)
+    )
+  )
+)
+
 ;; read only functions
 
 (define-read-only (get-file-info (file-hash (buff 32)))
@@ -247,8 +472,8 @@
   (map-get? file-backups { file-hash: file-hash, provider: provider })
 )
 
-(define-read-only (get-proof-info (file-hash (buff 32)) (provider principal) (block-heightt uint))
-  (map-get? proof-submissions { file-hash: file-hash, provider: provider, block-height: stacks-block-height })
+(define-read-only (get-proof-info (file-hash (buff 32)) (provider principal) (block-height-value uint))
+  (map-get? proof-submissions { file-hash: file-hash, provider: provider, block-height: block-height-value })
 )
 
 (define-read-only (get-token-balance (account principal))
@@ -263,8 +488,42 @@
   {
     total-files: (var-get total-files-backed-up),
     total-rewards: (var-get total-rewards-distributed),
-    contract-balance: (var-get contract-balance)
+    contract-balance: (var-get contract-balance),
+    total-versions: (var-get total-versions-created)
   }
+)
+
+(define-read-only (get-file-version (file-hash (buff 32)) (version uint))
+  (map-get? file-versions { file-hash: file-hash, version: version })
+)
+
+(define-read-only (get-version-metadata (file-hash (buff 32)))
+  (map-get? version-metadata { file-hash: file-hash })
+)
+
+(define-read-only (get-version-links (file-hash (buff 32)) (version uint))
+  (map-get? version-links { file-hash: file-hash, version: version })
+)
+
+(define-read-only (get-file-version-history (file-hash (buff 32)))
+  (match (map-get? version-metadata { file-hash: file-hash })
+    metadata
+    (ok {
+      latest-version: (get latest-version metadata),
+      total-versions: (get total-versions metadata),
+      created-by: (get created-by metadata),
+      last-updated: (get last-updated metadata)
+    })
+    ERR_FILE_NOT_FOUND
+  )
+)
+
+(define-read-only (get-latest-version (file-hash (buff 32)))
+  (match (map-get? version-metadata { file-hash: file-hash })
+    metadata
+    (map-get? file-versions { file-hash: file-hash, version: (get latest-version metadata) })
+    none
+  )
 )
 
 (define-read-only (calculate-storage-rewards (file-hash (buff 32)) (provider principal))
@@ -308,6 +567,20 @@
           )
         )
       })
+    )
+    false
+  )
+)
+
+(define-private (cleanup-versions-at-version (file-hash (buff 32)) (version uint) (target-version uint))
+  (if (<= version target-version)
+    (match (map-get? file-versions { file-hash: file-hash, version: version })
+      version-data
+      (map-set file-versions
+        { file-hash: file-hash, version: version }
+        (merge version-data { is-active: false })
+      )
+      false
     )
     false
   )
