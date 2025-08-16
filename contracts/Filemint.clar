@@ -17,6 +17,12 @@
 (define-constant ERR_INVALID_VERSION (err u110))
 (define-constant ERR_VERSION_LIMIT_EXCEEDED (err u111))
 (define-constant ERR_CANNOT_DELETE_LATEST (err u112))
+(define-constant ERR_ACCESS_DENIED (err u113))
+(define-constant ERR_PERMISSION_EXISTS (err u114))
+(define-constant ERR_PERMISSION_NOT_FOUND (err u115))
+(define-constant ERR_INVALID_PERMISSION_LEVEL (err u116))
+(define-constant ERR_CANNOT_REVOKE_OWNER (err u117))
+(define-constant ERR_REQUEST_NOT_FOUND (err u118))
 
 (define-constant BACKUP_DURATION u144) ;; ~24 hours in blocks
 (define-constant MIN_STAKE_AMOUNT u1000)
@@ -24,12 +30,17 @@
 (define-constant PROOF_INTERVAL u72) ;; ~12 hours
 (define-constant MAX_VERSIONS_PER_FILE u10)
 (define-constant VERSION_CLEANUP_THRESHOLD u5)
+(define-constant PERMISSION_READ u1)
+(define-constant PERMISSION_WRITE u2)
+(define-constant PERMISSION_ADMIN u3)
+(define-constant MAX_SHARED_USERS u20)
 
 ;; data vars
 (define-data-var total-files-backed-up uint u0)
 (define-data-var total-rewards-distributed uint u0)
 (define-data-var contract-balance uint u0)
 (define-data-var total-versions-created uint u0)
+(define-data-var total-permissions-granted uint u0)
 
 ;; data maps
 (define-map files
@@ -106,6 +117,47 @@
   {
     previous-version: (optional uint),
     next-version: (optional uint)
+  }
+)
+
+(define-map file-permissions
+  { file-hash: (buff 32), user: principal }
+  {
+    permission-level: uint,
+    granted-by: principal,
+    granted-at: uint,
+    expires-at: (optional uint),
+    is-active: bool
+  }
+)
+
+(define-map shared-files
+  { file-hash: (buff 32) }
+  {
+    owner: principal,
+    total-shared-users: uint,
+    is-public: bool,
+    created-at: uint,
+    last-shared: uint
+  }
+)
+
+(define-map access-requests
+  { file-hash: (buff 32), requester: principal }
+  {
+    requested-at: uint,
+    permission-level: uint,
+    message: (string-ascii 256),
+    is-pending: bool
+  }
+)
+
+(define-map access-logs
+  { file-hash: (buff 32), user: principal, access-time: uint }
+  {
+    action: (string-ascii 64),
+    permission-used: uint,
+    success: bool
   }
 )
 
@@ -458,6 +510,202 @@
   )
 )
 
+(define-public (grant-file-access (file-hash (buff 32)) (user principal) (permission-level uint) (expires-at (optional uint)))
+  (let (
+    (file-data (unwrap! (map-get? files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (existing-permission (map-get? file-permissions { file-hash: file-hash, user: user }))
+    (shared-data (map-get? shared-files { file-hash: file-hash }))
+  )
+    (asserts! (is-eq tx-sender (get owner file-data)) ERR_UNAUTHORIZED)
+    (asserts! (and (>= permission-level PERMISSION_READ) (<= permission-level PERMISSION_ADMIN)) ERR_INVALID_PERMISSION_LEVEL)
+    (asserts! (is-none existing-permission) ERR_PERMISSION_EXISTS)
+    
+    (if (is-some shared-data)
+      (let ((shared-info (unwrap-panic shared-data)))
+        (asserts! (< (get total-shared-users shared-info) MAX_SHARED_USERS) ERR_INVALID_FILE)
+        (map-set shared-files
+          { file-hash: file-hash }
+          (merge shared-info {
+            total-shared-users: (+ (get total-shared-users shared-info) u1),
+            last-shared: stacks-block-height
+          })
+        )
+      )
+      (map-set shared-files
+        { file-hash: file-hash }
+        {
+          owner: (get owner file-data),
+          total-shared-users: u1,
+          is-public: false,
+          created-at: stacks-block-height,
+          last-shared: stacks-block-height
+        }
+      )
+    )
+    
+    (map-set file-permissions
+      { file-hash: file-hash, user: user }
+      {
+        permission-level: permission-level,
+        granted-by: tx-sender,
+        granted-at: stacks-block-height,
+        expires-at: expires-at,
+        is-active: true
+      }
+    )
+    
+    (var-set total-permissions-granted (+ (var-get total-permissions-granted) u1))
+    (ok true)
+  )
+)
+
+(define-public (revoke-file-access (file-hash (buff 32)) (user principal))
+  (let (
+    (file-data (unwrap! (map-get? files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (permission-data (unwrap! (map-get? file-permissions { file-hash: file-hash, user: user }) ERR_PERMISSION_NOT_FOUND))
+    (shared-data (unwrap! (map-get? shared-files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner file-data)) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq user (get owner file-data))) ERR_CANNOT_REVOKE_OWNER)
+    (asserts! (get is-active permission-data) ERR_PERMISSION_NOT_FOUND)
+    
+    (map-set file-permissions
+      { file-hash: file-hash, user: user }
+      (merge permission-data { is-active: false })
+    )
+    
+    (map-set shared-files
+      { file-hash: file-hash }
+      (merge shared-data {
+        total-shared-users: (- (get total-shared-users shared-data) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (request-file-access (file-hash (buff 32)) (permission-level uint) (message (string-ascii 256)))
+  (let (
+    (file-data (unwrap! (map-get? files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (existing-request (map-get? access-requests { file-hash: file-hash, requester: tx-sender }))
+    (existing-permission (map-get? file-permissions { file-hash: file-hash, user: tx-sender }))
+  )
+    (asserts! (not (is-eq tx-sender (get owner file-data))) ERR_UNAUTHORIZED)
+    (asserts! (and (>= permission-level PERMISSION_READ) (<= permission-level PERMISSION_ADMIN)) ERR_INVALID_PERMISSION_LEVEL)
+    (asserts! (is-none existing-request) ERR_PERMISSION_EXISTS)
+    (asserts! (is-none existing-permission) ERR_PERMISSION_EXISTS)
+    
+    (map-set access-requests
+      { file-hash: file-hash, requester: tx-sender }
+      {
+        requested-at: stacks-block-height,
+        permission-level: permission-level,
+        message: message,
+        is-pending: true
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-access-request (file-hash (buff 32)) (requester principal) (expires-at (optional uint)))
+  (let (
+    (file-data (unwrap! (map-get? files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (request-data (unwrap! (map-get? access-requests { file-hash: file-hash, requester: requester }) ERR_REQUEST_NOT_FOUND))
+    (shared-data (map-get? shared-files { file-hash: file-hash }))
+  )
+    (asserts! (is-eq tx-sender (get owner file-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-pending request-data) ERR_REQUEST_NOT_FOUND)
+    
+    (map-set access-requests
+      { file-hash: file-hash, requester: requester }
+      (merge request-data { is-pending: false })
+    )
+    
+    (if (is-some shared-data)
+      (let ((shared-info (unwrap-panic shared-data)))
+        (map-set shared-files
+          { file-hash: file-hash }
+          (merge shared-info {
+            total-shared-users: (+ (get total-shared-users shared-info) u1),
+            last-shared: stacks-block-height
+          })
+        )
+      )
+      (map-set shared-files
+        { file-hash: file-hash }
+        {
+          owner: (get owner file-data),
+          total-shared-users: u1,
+          is-public: false,
+          created-at: stacks-block-height,
+          last-shared: stacks-block-height
+        }
+      )
+    )
+    
+    (map-set file-permissions
+      { file-hash: file-hash, user: requester }
+      {
+        permission-level: (get permission-level request-data),
+        granted-by: tx-sender,
+        granted-at: stacks-block-height,
+        expires-at: expires-at,
+        is-active: true
+      }
+    )
+    
+    (var-set total-permissions-granted (+ (var-get total-permissions-granted) u1))
+    (ok true)
+  )
+)
+
+(define-public (update-permission-level (file-hash (buff 32)) (user principal) (new-permission-level uint))
+  (let (
+    (file-data (unwrap! (map-get? files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (permission-data (unwrap! (map-get? file-permissions { file-hash: file-hash, user: user }) ERR_PERMISSION_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get owner file-data)) ERR_UNAUTHORIZED)
+    (asserts! (and (>= new-permission-level PERMISSION_READ) (<= new-permission-level PERMISSION_ADMIN)) ERR_INVALID_PERMISSION_LEVEL)
+    (asserts! (get is-active permission-data) ERR_PERMISSION_NOT_FOUND)
+    
+    (map-set file-permissions
+      { file-hash: file-hash, user: user }
+      (merge permission-data { permission-level: new-permission-level })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (transfer-file-ownership (file-hash (buff 32)) (new-owner principal))
+  (let (
+    (file-data (unwrap! (map-get? files { file-hash: file-hash }) ERR_FILE_NOT_FOUND))
+    (shared-data (map-get? shared-files { file-hash: file-hash }))
+  )
+    (asserts! (is-eq tx-sender (get owner file-data)) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq tx-sender new-owner)) ERR_INVALID_FILE)
+    
+    (map-set files
+      { file-hash: file-hash }
+      (merge file-data { owner: new-owner })
+    )
+    
+    (match shared-data
+      shared-info
+      (map-set shared-files
+        { file-hash: file-hash }
+        (merge shared-info { owner: new-owner })
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
 ;; read only functions
 
 (define-read-only (get-file-info (file-hash (buff 32)))
@@ -489,8 +737,86 @@
     total-files: (var-get total-files-backed-up),
     total-rewards: (var-get total-rewards-distributed),
     contract-balance: (var-get contract-balance),
-    total-versions: (var-get total-versions-created)
+    total-versions: (var-get total-versions-created),
+    total-permissions: (var-get total-permissions-granted)
   }
+)
+
+(define-read-only (get-file-permissions (file-hash (buff 32)) (user principal))
+  (map-get? file-permissions { file-hash: file-hash, user: user })
+)
+
+(define-read-only (get-shared-file-info (file-hash (buff 32)))
+  (map-get? shared-files { file-hash: file-hash })
+)
+
+(define-read-only (get-access-request (file-hash (buff 32)) (requester principal))
+  (map-get? access-requests { file-hash: file-hash, requester: requester })
+)
+
+(define-read-only (get-access-log (file-hash (buff 32)) (user principal) (access-time uint))
+  (map-get? access-logs { file-hash: file-hash, user: user, access-time: access-time })
+)
+
+(define-read-only (has-file-access (file-hash (buff 32)) (user principal) (required-permission uint))
+  (let (
+    (file-data (map-get? files { file-hash: file-hash }))
+    (permission-data (map-get? file-permissions { file-hash: file-hash, user: user }))
+  )
+    (match file-data
+      file-info
+      (if (is-eq user (get owner file-info))
+        (ok true)
+        (match permission-data
+          permission-info
+          (if (and 
+                (get is-active permission-info)
+                (>= (get permission-level permission-info) required-permission)
+                (match (get expires-at permission-info)
+                  expiry (< stacks-block-height expiry)
+                  true))
+            (ok true)
+            (ok false))
+          (ok false)))
+      ERR_FILE_NOT_FOUND)
+  )
+)
+
+(define-read-only (get-user-shared-files (user principal))
+  (ok {
+    owned-files: u0,
+    shared-files: u0,
+    total-permissions: u0
+  })
+)
+
+(define-read-only (check-permission-expiry (file-hash (buff 32)) (user principal))
+  (match (map-get? file-permissions { file-hash: file-hash, user: user })
+    permission-data
+    (match (get expires-at permission-data)
+      expiry
+      (ok (> stacks-block-height expiry))
+      (ok false))
+    ERR_PERMISSION_NOT_FOUND)
+)
+
+(define-read-only (get-file-access-summary (file-hash (buff 32)))
+  (let (
+    (file-data (map-get? files { file-hash: file-hash }))
+    (shared-data (map-get? shared-files { file-hash: file-hash }))
+  )
+    (match file-data
+      file-info
+      (ok {
+        owner: (get owner file-info),
+        is-shared: (is-some shared-data),
+        total-users: (match shared-data
+          shared-info (get total-shared-users shared-info)
+          u0),
+        is-active: (get is-active file-info)
+      })
+      ERR_FILE_NOT_FOUND)
+  )
 )
 
 (define-read-only (get-file-version (file-hash (buff 32)) (version uint))
@@ -585,3 +911,8 @@
     false
   )
 )
+
+
+
+
+
